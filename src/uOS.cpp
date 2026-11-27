@@ -400,11 +400,11 @@ void FW::startTask(TaskId taskId) {
     task->start();
 }
 
-void FW::stopTask(TaskId taskId, bool waitShutdown) {
+void FW::stopTask(TaskId taskId, bool waitShutdown, bool drainQueue) {
     auto task = _requireTask(taskId);
 
-    SLOG(LogLevel::LOG_INFO, "Stoping task with id: {}", taskId);
-    task->stop(waitShutdown);
+    SLOG(LogLevel::LOG_INFO, "Stopping task with id: {} (waitShutdown: {}, drainQueue: {})", taskId, waitShutdown, drainQueue);
+    task->stop(waitShutdown, drainQueue);
 }
 
 std::string_view FW::getTaskState(TaskId taskId) {
@@ -495,74 +495,95 @@ void FW::_finishSyncScan(void) {
     _retireTasks(std::move(dead));
 }
 
-void FW::deleteTask(TaskId taskId) {
+void FW::deleteTask(TaskId taskId, bool drainQueue) {
     if (taskId == NO_TASK_ID) {
         return;
     }
 
-    SLOG(LogLevel::LOG_INFO, "Deleting task with id: {}", taskId);
+    auto task = _requireTask(taskId);
+    _deleteTask(std::move(task), taskId, drainQueue);
+}
 
-    // stop task
-    stopTask(taskId, true);
+void FW::_deleteTask(std::shared_ptr<Task> task, TaskId taskId, bool drainQueue) {
+    if (!task->tryBeginDelete()) {
+        // Already being deleted (e.g., task entered _terminationState -> _selfDelete()
+        // while draining queued events for an outer deleteTask(id, true)).
+        // Stop immediately so remaining queued events after termination are skipped.
+        task->stop(false, false);
+        return;
+    }
 
+    SLOG(LogLevel::LOG_INFO, "Deleting task with id: {} (drainQueue: {})", taskId, drainQueue);
+
+    // stop task (forwarding drainQueue option)
+    task->stop(true, drainQueue);
+
+    bool unlinked = false;
     std::shared_ptr<Task> owned;
     {
         std::lock_guard taskLock(_taskMutex);
         auto taskIter = _taskMap.find(taskId);
-        ASSERT_FOR_FATAL(taskIter != _taskMap.cend());
+        if (taskIter == _taskMap.cend()) {
+            ASSERT_FOR_FATAL(!_isRunning);
+        } else {
+            unlinked = true;
 
 #ifdef uOS_ENABLE_CLI
-        // get task name before deletion (needed to drop its CLI menu)
-        std::string taskName = taskIter->second->getName();
+            // get task name before deletion (needed to drop its CLI menu)
+            std::string taskName = taskIter->second->getName();
 #endif
 
-        owned = std::move(taskIter->second);
+            owned = std::move(taskIter->second);
 
-        // Unlink the map entry and the sync-list pointer. TaskRelease makes the id available after ~Task.
-        if (auto* syncTask = dynamic_cast<SyncTask*>(owned.get())) {
-            auto syncTaskIt = std::find(_syncTaskList.begin(), _syncTaskList.end(), syncTask);
-            ASSERT_FOR_FATAL(syncTaskIt != _syncTaskList.end());
-            _syncTaskList.erase(syncTaskIt);
-        }
-        ASSERT_FOR_FATAL(_taskMap.erase(taskId) == 1);
-
-        // The scan holds this raw pointer. Park the object; TaskRelease frees the id
-        // after the scan joins and ~Task returns. The bit stays set either way.
-        if (_syncScanActive) {
-            _syncScanGraveyard.push_back(std::move(owned));
-        }
-
-#ifdef uOS_ENABLE_CLI
-        // remove its cli menu if necessary
-        if (_cli) {
-            // check if it was last task of its kind
-            if (std::none_of(_taskMap.cbegin(), _taskMap.cend(),
-                             [name = std::string_view(taskName)](const auto& pair) { return pair.second->getName() == name; })) {
-                // post to cli scheduler for thread safety
-                _cliScheduler->Post([taskName = std::move(taskName)]() {
-                    // if there is a menu for this task, remove it
-                    auto it = _menuHandlerMap.find(taskName);
-                    if (it != _menuHandlerMap.end()) {
-                        it->second.Remove();
-                        _menuHandlerMap.erase(it);
-                        SLOG(LogLevel::LOG_INFO, "CLI menu for task: {} is removed", taskName);
-                    }
-                });
+            // Unlink the map entry and the sync-list pointer. TaskRelease makes the id available after ~Task.
+            if (auto* syncTask = dynamic_cast<SyncTask*>(owned.get())) {
+                auto syncTaskIt = std::find(_syncTaskList.begin(), _syncTaskList.end(), syncTask);
+                ASSERT_FOR_FATAL(syncTaskIt != _syncTaskList.end());
+                _syncTaskList.erase(syncTaskIt);
             }
-        }
+            ASSERT_FOR_FATAL(_taskMap.erase(taskId) == 1);
+
+            // The scan holds this raw pointer. Park the object; TaskRelease frees the id
+            // after the scan joins and ~Task returns. The bit stays set either way.
+            if (_syncScanActive) {
+                _syncScanGraveyard.push_back(std::move(owned));
+            }
+
+#ifdef uOS_ENABLE_CLI
+            // remove its cli menu if necessary
+            if (_cli) {
+                // check if it was last task of its kind
+                if (std::none_of(_taskMap.cbegin(), _taskMap.cend(),
+                                 [name = std::string_view(taskName)](const auto& pair) { return pair.second->getName() == name; })) {
+                    // post to cli scheduler for thread safety
+                    _cliScheduler->Post([taskName = std::move(taskName)]() {
+                        // if there is a menu for this task, remove it
+                        auto it = _menuHandlerMap.find(taskName);
+                        if (it != _menuHandlerMap.end()) {
+                            it->second.Remove();
+                            _menuHandlerMap.erase(it);
+                            SLOG(LogLevel::LOG_INFO, "CLI menu for task: {} is removed", taskName);
+                        }
+                    });
+                }
+            }
 #endif
+        }
     }
 
     // Subscriptions and receiver timers, while this id is still reserved.
     // The id is freed later, after ~Task returns.
-    _dropTaskRegistrations(taskId);
-
-    // Destructor may re-enter FW. Do this after the registration locks are released.
-    if (owned) {
-        std::vector<std::shared_ptr<Task>> dying;
-        dying.push_back(std::move(owned));
-        _retireTasks(std::move(dying));
+    if (unlinked) {
+        _dropTaskRegistrations(taskId);
     }
+
+    // Destructor may re-enter FW. Drop all local references after all locks are released.
+    std::vector<std::shared_ptr<Task>> dying;
+    dying.push_back(std::move(task));
+    if (owned) {
+        dying.push_back(std::move(owned));
+    }
+    _retireTasks(std::move(dying));
 }
 
 void FW::postEvent(TaskId taskId, std::shared_ptr<const Event> event) {
@@ -720,12 +741,17 @@ void FW::unsubscribe(std::initializer_list<SignalId> signalList, TaskId subsId) 
 // }
 
 void FW::deleteAsyncTask(TaskId taskId) {
-    // stop task first
-    stopTask(taskId, false);
+    auto task = _requireTask(taskId);
+    task->stop(false, false);
+
+    if (task->isDeleting()) {
+        SLOG(LogLevel::LOG_INFO, "Self delete skipped for task id: {} (deletion already in progress)", taskId);
+        return;
+    }
 
     // add to delete list
     std::lock_guard<std::mutex> lock(_listMutex);
-    _deleteList.push_back(taskId);
+    _deleteList.emplace_back(taskId, task);
     SLOG(LogLevel::LOG_INFO, "Self delete is schduled for task id: {}", taskId);
 }
 
@@ -954,20 +980,19 @@ void FW::_handleTick(void) // todo: inline yap
 
 void FW::_handleDelete(void) // todo: inline yap
 {
-    std::lock_guard<std::mutex> lock(_listMutex);
-
-    // if(_stopList.empty() == false){
-    //     for(TaskId taskId : _stopList){
-    //         stopTask(taskId);
-    //     }
-    //     _stopList.clear();
-    // }
-
-    if (_deleteList.empty() == false) {
-        for (TaskId taskId : _deleteList) {
-            deleteTask(taskId);
+    std::vector<std::pair<TaskId, std::weak_ptr<Task>>> toDelete;
+    {
+        std::lock_guard<std::mutex> lock(_listMutex);
+        if (_deleteList.empty()) {
+            return;
         }
-        _deleteList.clear();
+        toDelete.swap(_deleteList);
+    }
+
+    for (auto& [taskId, weakTask] : toDelete) {
+        if (auto task = weakTask.lock()) {
+            _deleteTask(std::move(task), taskId, false);
+        }
     }
 }
 

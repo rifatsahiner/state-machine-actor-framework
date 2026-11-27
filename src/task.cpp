@@ -24,7 +24,13 @@ void Task::init(void){
 
 void Task::start(void)
 {
-    if(_isRunning.load(std::memory_order_relaxed) == false){
+    bool stopped = false;
+    {
+        std::lock_guard<std::mutex> lock(_queueMutex);
+        stopped = (_state == RunState::Stopped);
+    }
+
+    if (stopped) {
         StateMachine::init();
         resume(true);
     } else {

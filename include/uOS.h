@@ -50,9 +50,14 @@ public:
 
     // task op
     static void startTask(TaskId);
-    static void stopTask(TaskId, bool waitShutdown = true);
+    // waitShutdown: for AsyncTask, joins the task thread (do not call with waitShutdown=true
+    // from the task's own thread). For SyncTask, waits for an active runCycle only when called
+    // from outside a sync cycle; a sync-cycle thread never blocks on another sync cycle (the
+    // active cycle owns the machine and finishes Draining / exits on Stopped).
+    static void stopTask(TaskId, bool waitShutdown = true, bool drainQueue = false);
     static void resumeTask(TaskId, bool cleanStart);
-    static void deleteTask(TaskId); // do not call from state-handler for its own task
+    // For AsyncTask, do not call from a state-handler for its own task.
+    static void deleteTask(TaskId, bool drainQueue = false);
     static std::string_view getTaskState(TaskId taskId);
     static bool isTaskIdle(TaskId taskId);
 
@@ -92,7 +97,7 @@ private:
     static inline bool _syncScanActive = false;
     static inline std::vector<std::shared_ptr<Task>> _syncScanGraveyard;
     static inline std::shared_mutex _taskMutex;
-    static inline std::vector<TaskId> _deleteList;
+    static inline std::vector<std::pair<TaskId, std::weak_ptr<Task>>> _deleteList;
     static inline std::mutex _listMutex;
 
     // timer related. Ids 1 .. MAX-1; IDLE_TIMER_ID is never stored.
@@ -126,6 +131,7 @@ private:
     static TimerId _setupTimedEvent(bool, bool, uint_fast16_t, std::shared_ptr<const Event>&&, TaskId receiverTaskId = NO_TASK_ID);
     static void _handleTick(void);
     static void _handleDelete(void);
+    static void _deleteTask(std::shared_ptr<Task> task, TaskId taskId, bool drainQueue);
     static void _finishSyncScan(void);
     // Drops these references outside _taskMutex. TaskRelease frees each id.
     static void _retireTasks(std::vector<std::shared_ptr<Task>> dying);

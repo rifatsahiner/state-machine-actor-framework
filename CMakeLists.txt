@@ -359,6 +359,8 @@ if(uOS_BUILD_TESTS)
     target_link_libraries(create_child_test PRIVATE ${PROJECT_NAME})
     add_executable(task_id_test tests/task_id_test.cpp)
     target_link_libraries(task_id_test PRIVATE ${PROJECT_NAME})
+    add_executable(delete_task_drain_test tests/delete_task_drain_test.cpp)
+    target_link_libraries(delete_task_drain_test PRIVATE ${PROJECT_NAME})
 endif()
 
 
@@ -366,8 +368,9 @@ endif()
 # Task -> Actor
 # evaluate timer functionality with grok
 # task queue icin moodycamel::ConcurrentQueue dene. evaluate queue functionality with grok
+# task.h'da sadece framework tarafından çağırılması gereken fonksiyonlar friendship ile gizlenebilir mi?
+# moving RunState, _eventQueue, _queueMutex, and _state into Task's private: section with friend class AsyncTask; and friend class SyncTask; (leaving const TaskId _id; in protected:)
 # error ve warning loglar ayrı bir dosyada tutulabilir mi? tüm errorları tek yerde görebilmek için
-# on deleteTask -> task queue'de bulunan eventleri bitirsin mi?
 # CLI ve _getStateNameMap tekrar değerlendirilecek. _getStateNameMap kullanılmıyorsa kaldırılacak
 # AI uygulama usr/bin klasörüne yüklendiğinde orada LOG klasörü yaratamayacağı için XDG_STATE_HOME diye bir yere koydu logları. Burayı düzelt
 # reduce standard requirement to c++17. düşürmek mantıklı değil, zaten yeni projeleri hedefliyoruz. c++20 için genel olarak review yapılmalı

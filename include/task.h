@@ -41,9 +41,11 @@ public:
     // framework service methods, do not use in user task code
     void init(void);
     void start(void);
-    virtual void stop(bool waitJoin = true) = 0;
+    virtual void stop(bool waitJoin = true, bool drainQueue = false) = 0;
     virtual void resume(bool cleanStart = true) = 0;
     virtual void putEvent(std::shared_ptr<const Event>&&) = 0;
+    bool tryBeginDelete(void) noexcept { return !_deleting.exchange(true, std::memory_order_acq_rel); }
+    bool isDeleting(void) const noexcept { return _deleting.load(std::memory_order_acquire); }
     std::string getName(void) const;
     std::string_view getState(void) const;
     void setLogLevels(LogLevel fileLevel, LogLevel uiLevel) { _log.setLevels(fileLevel, uiLevel); }
@@ -103,9 +105,12 @@ protected:
     }
 
     // protected members
+    enum class RunState : uint8_t { Stopped, Running, Draining };
+
     const TaskId _id;
     std::queue<std::shared_ptr<const Event>> _eventQueue;
-    std::atomic<bool> _isRunning{false};
+    std::mutex _queueMutex;
+    RunState _state{RunState::Stopped};
 
 private:
     virtual std::string _getTaskName(void) const = 0;
@@ -115,11 +120,12 @@ private:
     LogStream _log;
     std::vector<std::pair<State, std::string_view>>
         _stateNameMap; // couldnt make State work as a key for unordered_map or map, so using vector of pairs
+    std::atomic<bool> _deleting{false};
 };
 
 class AsyncTask : public Task {
 public:
-    void stop(bool waitJoin = true) override;
+    void stop(bool waitJoin = true, bool drainQueue = false) override;
     void resume(bool cleanStart = true) override;
     void putEvent(std::shared_ptr<const Event>&& event) override;
 #ifndef NDEBUG
@@ -136,7 +142,7 @@ protected:
 
 private:
     std::thread _taskThead;
-    std::mutex _threadMutex;
+    std::mutex _joinMutex;
     std::condition_variable _taskCv;
 #ifndef NDEBUG
     std::atomic<bool> _isProcessing{false}; // Only in non-release
@@ -147,7 +153,7 @@ private:
 
 class SyncTask : public Task {
 public:
-    void stop(bool waitJoin = true) override;
+    void stop(bool waitJoin = true, bool drainQueue = false) override;
     void resume(bool cleanStart = true) override;
     void putEvent(std::shared_ptr<const Event>&& event) override;
     // Below uOS_FW_SYNC_TASKS_PER_THREAD registered sync tasks, the framework
@@ -167,7 +173,10 @@ protected:
     void _selfDelete(void) override;
 
 private:
-    std::mutex _queueMutex;
+    std::condition_variable _cycleCv;
+    bool _inCycle{false};
+
+    void _drainCycle(std::unique_lock<std::mutex>& lock);
 };
 
 } // namespace uOS

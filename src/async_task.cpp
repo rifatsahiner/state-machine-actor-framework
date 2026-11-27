@@ -1,49 +1,64 @@
 
 #include "uOS.h"
 
+#include <sstream>
 
 namespace uOS {
 
-
 AsyncTask::~AsyncTask() {
-    if(_taskThead.joinable()) {
+    std::lock_guard<std::mutex> joinLock(_joinMutex);
+    if (_taskThead.joinable()) {
         LOG(LogLevel::LOG_ERROR, "Async task destructor called while task thread is still joinable");
-        _isRunning.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(_queueMutex);
+            _state = RunState::Stopped;
+        }
         _taskCv.notify_one();
         _taskThead.join();
     }
 }
 
-void AsyncTask::putEvent(std::shared_ptr<const Event>&& newEvent)
-{    
-    // lock the queue
-    std::lock_guard<std::mutex> lock(_threadMutex);
+void AsyncTask::putEvent(std::shared_ptr<const Event>&& newEvent) {
+    std::lock_guard<std::mutex> lock(_queueMutex);
+    if (_state == RunState::Draining) {
+        LOG(LogLevel::LOG_DEBUG, "Dropping event -> signalId: {} while task is draining", newEvent->signal);
+        return;
+    }
 
-    // put event into te queue
     _eventQueue.emplace(std::move(newEvent));
-    
-    _taskCv.notify_one();  // Always notify (safe: spurious wakes are harmless)
+    _taskCv.notify_one();
 }
 
 #ifndef NDEBUG
 bool AsyncTask::isIdle(void) {
-    std::lock_guard<std::mutex> lock(_threadMutex);
-    // std::cout << "queue: " << _eventQueue.size() << ", processing: " << _isProcessing.load(std::memory_order_relaxed) << std::endl;
+    std::lock_guard<std::mutex> lock(_queueMutex);
     return _eventQueue.empty() && _isProcessing.load(std::memory_order_relaxed) == false;
 }
 #endif
 
-
-void AsyncTask::stop(bool waitJoin) 
-{    
-    {
-        // std::lock_guard<std::mutex> lock(_threadMutex);
-        _isRunning.store(false, std::memory_order_relaxed);
-        _taskCv.notify_one();  // Wake if waiting (predicate will see !_isRunning)
+void AsyncTask::stop(bool waitJoin, bool drainQueue) {
+    // Hold _joinMutex across the state change and join when waitJoin is true so
+    // stop(true) and resume() share one critical section (lock order: _joinMutex -> _queueMutex).
+    // waitJoin == false (e.g. _selfStop / _selfDelete) must not lock _joinMutex so it cannot
+    // deadlock against an external caller currently blocked in join().
+    std::unique_lock<std::mutex> joinLock(_joinMutex, std::defer_lock);
+    if (waitJoin) {
+        joinLock.lock();
     }
 
-    if(waitJoin == true){
-        if(_taskThead.joinable()) {
+    {
+        std::lock_guard<std::mutex> lock(_queueMutex);
+        if (drainQueue && _state != RunState::Stopped) {
+            _state = RunState::Draining;
+        } else {
+            _state = RunState::Stopped;
+        }
+    }
+    _taskCv.notify_one();
+
+    if (waitJoin) {
+        if (_taskThead.joinable()) {
+            ASSERT_FOR_FATAL(_taskThead.get_id() != std::this_thread::get_id());
             LOG(LogLevel::LOG_INFO, "Waiting for task thread to join");
             _taskThead.join();
         } else {
@@ -55,40 +70,52 @@ void AsyncTask::stop(bool waitJoin)
 }
 
 void AsyncTask::resume(bool cleanStart) {
-    if(_isRunning.load(std::memory_order_relaxed) == false)
+    std::lock_guard<std::mutex> joinLock(_joinMutex);
     {
-        if(cleanStart == true) {
-            // clear event queue
-            std::lock_guard<std::mutex> lock(_threadMutex);
+        std::lock_guard<std::mutex> lock(_queueMutex);
+        if (_state != RunState::Stopped) {
+            LOG(LogLevel::LOG_ERROR, "Resume called for already running task");
+            return;
+        }
+    }
+
+    if (_taskThead.joinable()) {
+        _taskThead.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(_queueMutex);
+        if (cleanStart) {
             std::queue<std::shared_ptr<const Event>> empty;
             std::swap(_eventQueue, empty);
         }
-
-        _isRunning.store(true, std::memory_order_relaxed);
-        _taskThead = std::thread {&AsyncTask::_taskLoop, this};
-
-        std::ostringstream oss;
-        oss << _taskThead.get_id();  // thread id is not formatable, so use ostringstream
-        LOG(LogLevel::LOG_INFO, "Task started with thread id: {}", oss.str());
-    } else {
-        LOG(LogLevel::LOG_ERROR, "Resume called for already running task");
+        _state = RunState::Running;
+        _taskThead = std::thread{&AsyncTask::_taskLoop, this};
     }
+
+    std::ostringstream oss;
+    oss << _taskThead.get_id(); // thread id is not formatable, so use ostringstream
+    LOG(LogLevel::LOG_INFO, "Task started with thread id: {}", oss.str());
 }
 
-void AsyncTask::_taskLoop(void)
-{
+void AsyncTask::_taskLoop(void) {
     prepareLogThread();
-    std::unique_lock<std::mutex> threadLock(_threadMutex);
+    std::unique_lock<std::mutex> threadLock(_queueMutex);
 
     LOG(LogLevel::LOG_INFO, "Task thread loop entry");
 
     while (true) {
-        // Wait while empty and running (atomic under mutex)
-        while (_eventQueue.empty() && _isRunning.load(std::memory_order_relaxed)) {
+        while (_eventQueue.empty() && _state == RunState::Running) {
             _taskCv.wait(threadLock);
         }
 
-        if (!_isRunning.load(std::memory_order_relaxed)) {
+        if (_state == RunState::Stopped) {
+            break;
+        }
+
+        if (_eventQueue.empty()) {
+            // _state == RunState::Draining and all queued events have been processed
+            _state = RunState::Stopped;
             break;
         }
 
@@ -96,11 +123,10 @@ void AsyncTask::_taskLoop(void)
         _isProcessing.store(true, std::memory_order_relaxed);
 #endif
 
-        // Queue not empty: pop while holding
         auto currentEvent = std::move(_eventQueue.front());
         _eventQueue.pop();
 
-        threadLock.unlock();  // Release for dispatch (non-blocking)
+        threadLock.unlock();
 
         LOG(LogLevel::LOG_TRACE, "get event -> signalId: {}", currentEvent->signal);
         dispatch(*currentEvent);
@@ -109,17 +135,22 @@ void AsyncTask::_taskLoop(void)
         _isProcessing.store(false, std::memory_order_relaxed);
 #endif
 
-        threadLock.lock();  // Re-acquire for next iteration's check
+        threadLock.lock();
     }
-      
+
     threadLock.unlock();
     LOG(LogLevel::LOG_INFO, "Task thread loop exit");
 }
 
-void AsyncTask::_selfStop(void) { FW::stopTask(_id, false); }
+void AsyncTask::_selfStop(void) { stop(false, false); }
 
-void AsyncTask::_selfDelete(void) { FW::deleteAsyncTask(_id); }
+void AsyncTask::_selfDelete(void) {
+    if (isDeleting()) {
+        stop(false, false);
+        return;
+    }
+    FW::deleteAsyncTask(_id);
+}
 
-
-}    // namespace uOS
+} // namespace uOS
 
