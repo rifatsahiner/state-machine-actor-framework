@@ -87,7 +87,7 @@ class FLogView : public FLogViewBase {
 
 class FLogViewMulti : public FLogViewBase {
   public:
-    explicit FLogViewMulti(finalcut::FWidget* parent = nullptr, uint_fast16_t scrollBackLimit = DEFAULT_LOG_BUFFER_SIZE, uint_fast16_t viewLimit = DEFAULT_MAX_VIEW_COUNT);
+    explicit FLogViewMulti(finalcut::FWidget* parent, uint_fast16_t scrollBackLimit, uint_fast16_t viewLimit);
 
     void log(std::wstring&& logLine, LogLevel logLevel, uint_fast16_t viewId);
     void clear(void) override;
@@ -110,8 +110,6 @@ class FLogViewMulti : public FLogViewBase {
     uint_fast16_t _activeViewId;
     bool _isRemoving{false};
     const uint_fast16_t _viewSize;
-
-    static constexpr uint_fast16_t DEFAULT_MAX_VIEW_COUNT = 200;
 };
 
 // append with FString r-value referance

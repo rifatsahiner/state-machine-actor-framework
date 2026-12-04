@@ -13,8 +13,12 @@
 
 namespace uOS {
 
-// thread_count = taskCount / uOS_FW_SYNC_TASKS_PER_THREAD + 1, including taskCount 0.
-size_t syncScanThreadCount(size_t taskCount);
+// thread_count = taskCount / syncTasksPerThread + 1, including taskCount 0.
+size_t syncScanThreadCount(size_t taskCount, size_t syncTasksPerThread = DEFAULT_SYNC_TASKS_PER_THREAD);
+
+// Maximum total scan threads (caller + workers) for this host:
+// hardware_concurrency() (falling back to 8 if 0), clamped to [2, 64].
+size_t maxSyncScanThreadCount(size_t hwThreads = std::thread::hardware_concurrency());
 
 struct SyncScanRange {
     size_t begin;
@@ -32,7 +36,7 @@ public:
     using StartFn = void (*)();
 
     // extraWorkers threads are started immediately. onStart runs once on each, before it waits.
-    explicit SyncTaskScanner(size_t extraWorkers, StartFn onStart = nullptr);
+    explicit SyncTaskScanner(size_t extraWorkers, StartFn onStart = nullptr, size_t syncTasksPerThread = DEFAULT_SYNC_TASKS_PER_THREAD);
     ~SyncTaskScanner();
 
     SyncTaskScanner(const SyncTaskScanner&) = delete;
@@ -51,6 +55,7 @@ private:
 
     size_t _extraWorkers;
     StartFn _onStart;
+    size_t _syncTasksPerThread;
     std::vector<std::thread> _workers;
     std::mutex _mutex;
     std::condition_variable _cvStart;

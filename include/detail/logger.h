@@ -20,6 +20,7 @@ struct LogLimits {
 };
 
 inline constexpr uint16_t kSystemViewId = 0xFFFE;
+static_assert(MAX_TASK_COUNT_LIMIT < kSystemViewId, "TaskId range must not collide with kSystemViewId");
 
 class Logger {
 public:
@@ -46,8 +47,8 @@ public:
     static std::vector<std::string> capturedUi();
 
 private:
-    static LogStream makeStream(const std::filesystem::path& folder, const std::filesystem::path& path, std::string loggerName,
-                                std::string typeName, uint16_t viewId, LogLimits limits, bool system, TaskId id);
+    static LogStream makeStream(const std::filesystem::path& folder, const std::filesystem::path& path, std::string loggerName, std::string typeName,
+                                uint16_t viewId, LogLimits limits, bool system, TaskId id, bool attachTui = true);
 };
 
 } // namespace uOS

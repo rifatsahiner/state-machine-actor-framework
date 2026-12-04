@@ -861,7 +861,7 @@ void testAsyncStopResumeRaceStress() {
 void testLiveFrameworkConcurrency() {
     // Prepare parallel sync-scan mutual-delete tasks BEFORE FW::run() starts so both slices
     // are guaranteed to enter their peer handlers concurrently on tick 0.
-    // Total sync tasks = 146 (>= uOS_FW_SYNC_TASKS_PER_THREAD = 144) -> 2 scan threads:
+    // Total sync tasks = 146 (>= DEFAULT_SYNC_TASKS_PER_THREAD = 144) -> 2 scan threads:
     // Slice 0: [0, 73) contains A1 (idx 0) and A2 (idx 1).
     // Slice 1: [73, 146) contains B1 (idx 144) and B2 (idx 145).
     auto traceA1 = std::make_shared<Trace>();
@@ -882,8 +882,8 @@ void testLiveFrameworkConcurrency() {
     const auto idA2 = uOS::FW::createTask<MutualPeerSyncTask>("peer-a2", traceA2, barrier2, peerOfA2, true, barrier2Ok);
 
     std::vector<uOS::TaskId> fillers;
-    fillers.reserve(uOS_FW_SYNC_TASKS_PER_THREAD - 2);
-    for (size_t i = 0; i < uOS_FW_SYNC_TASKS_PER_THREAD - 2; ++i) {
+    fillers.reserve(uOS::DEFAULT_SYNC_TASKS_PER_THREAD - 2);
+    for (size_t i = 0; i < uOS::DEFAULT_SYNC_TASKS_PER_THREAD - 2; ++i) {
         const auto fid = uOS::FW::createTask<IdleFillerSyncTask>("f" + std::to_string(i));
         uOS::FW::startTask(fid);
         fillers.push_back(fid);

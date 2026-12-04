@@ -32,9 +32,9 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fcntl.h>
 #include <filesystem>
 #include <limits>
@@ -167,6 +167,7 @@ std::shared_ptr<quill::Sink> g_systemFileSink;
 quill::Logger* g_stdio = nullptr;
 
 #ifdef uOS_ENABLE_TUI
+constexpr uint16_t kMaxTuiTaskViews = 63;
 finalcut::FApplication* g_tui = nullptr;
 FLogViewMulti* g_tuiView = nullptr;
 std::thread g_tuiThread;
@@ -1093,8 +1094,9 @@ void attachCapture(const std::shared_ptr<quill::Sink>& sink) {
 namespace uOS {
 
 LogStream Logger::makeStream(const std::filesystem::path& folder, const std::filesystem::path& path, std::string loggerName, std::string typeName,
-                             uint16_t viewId, LogLimits limits, bool system, TaskId id) {
+                             uint16_t viewId, LogLimits limits, bool system, TaskId id, bool attachTui) {
     (void)viewId;
+    (void)attachTui;
     ASSERT_FOR_FATAL(ensureWritableDir(folder));
     // The sink constructor opens the file and runs after_open on this thread.
     // That first open is counted by accountNewFile below. A later after_open is
@@ -1117,7 +1119,9 @@ LogStream Logger::makeStream(const std::filesystem::path& folder, const std::fil
     std::shared_ptr<quill::Sink> uiSink;
     if (g_tuiOn) {
 #ifdef uOS_ENABLE_TUI
-        uiSink = quill::Frontend::create_or_get_sink<TuiSink>("tui:" + path.string(), viewId);
+        if (attachTui) {
+            uiSink = quill::Frontend::create_or_get_sink<TuiSink>("tui:" + path.string(), viewId);
+        }
 #endif
     } else {
         uiSink = quill::Frontend::create_or_get_sink<quill::ConsoleSink>("console:" + path.string());
@@ -1271,7 +1275,7 @@ void Logger::init(int argc, char* argv[], const std::string& appName, std::optio
     if (quitCb.has_value()) {
         g_tui = new finalcut::FApplication(argc, argv);
         g_tui->initTerminal();
-        g_tuiView = new FLogViewMulti(g_tui, 1000);
+        g_tuiView = new FLogViewMulti(g_tui, 1000, kMaxTuiTaskViews + 1); // system view + up to 63 task views
         finalcut::FWidget::setMainWidget(g_tuiView);
         g_tuiView->setText(L"Logger");
         g_tuiView->unsetShadow();
@@ -1384,18 +1388,21 @@ LogStream Logger::openTask(std::string_view actorName, std::string_view instName
     const auto folder = g_logRoot / type;
     const auto file = uniqueLogPath(folder, stampLocal(), "_" + inst);
     const std::string loggerName = type + "/" + inst;
-    LogStream stream = makeStream(folder, file, loggerName, type, static_cast<uint16_t>(id), limits, false, id);
+
+    bool attachTui = false;
+#ifdef uOS_ENABLE_TUI
+    if (g_tuiOn && g_tuiView != nullptr) {
+        attachTui = g_tuiView->createView(static_cast<uint16_t>(id), loggerName);
+    }
+#endif
+
+    LogStream stream = makeStream(folder, file, loggerName, type, static_cast<uint16_t>(id), limits, false, id, attachTui);
 
     {
         std::lock_guard lock(g_taskMu);
         g_tasks.insert_or_assign(id, stream);
     }
 
-#ifdef uOS_ENABLE_TUI
-    if (g_tuiOn && g_tuiView != nullptr) {
-        g_tuiView->createView(static_cast<uint16_t>(id), loggerName);
-    }
-#endif
     return stream;
 }
 

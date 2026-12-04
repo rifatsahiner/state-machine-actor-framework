@@ -369,6 +369,7 @@ endif()
 # evaluate timer functionality with grok
 # task queue icin moodycamel::ConcurrentQueue dene. evaluate queue functionality with grok
 # task.h'da sadece framework tarafından çağırılması gereken fonksiyonlar friendship ile gizlenebilir mi?
+# overhaul TUI
 # moving RunState, _eventQueue, _queueMutex, and _state into Task's private: section with friend class AsyncTask; and friend class SyncTask; (leaving const TaskId _id; in protected:)
 # error ve warning loglar ayrı bir dosyada tutulabilir mi? tüm errorları tek yerde görebilmek için
 # CLI ve _getStateNameMap tekrar değerlendirilecek. _getStateNameMap kullanılmıyorsa kaldırılacak

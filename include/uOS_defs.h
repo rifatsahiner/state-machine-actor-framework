@@ -6,42 +6,48 @@
 #include <memory>
 #include <optional>
 
-#define uOS_FW_MAX_TASK_COUNT 1024
-#define uOS_FW_MAX_TIMER_COUNT 2048
+namespace uOS {
+
+// Runtime framework configuration limits and defaults.
+// ID 0 is reserved (NO_TASK_ID / IDLE_TIMER_ID):
+// - Live tasks use IDs 1..maxTaskCount (max 4095; internal usage table has maxTaskCount + 1 entries).
+// - Live timers use IDs 1..maxTimerCount (max 65535; free-list holds maxTimerCount entries).
+constexpr uint32_t MAX_TASK_COUNT_LIMIT = 4095;
+constexpr uint32_t MAX_TIMER_COUNT_LIMIT = 65535;
+
+constexpr uint32_t DEFAULT_MAX_TASK_COUNT = 1023;
+constexpr uint32_t DEFAULT_MAX_TIMER_COUNT = 4096;
 
 // One more scan thread per this many registered sync tasks.
-// thread_count = count / uOS_FW_SYNC_TASKS_PER_THREAD + 1
+// thread_count = count / syncTasksPerThread + 1
 // 144 puts 1024 tasks on 8 threads. A CPU-only sweep on this 8-thread
 // machine was a little faster at 16, and 8 stayed within 15% of that on a
 // warm run. Five threads, from a 256 divisor, stayed outside that band.
-#ifndef uOS_FW_SYNC_TASKS_PER_THREAD
-#define uOS_FW_SYNC_TASKS_PER_THREAD 144
-#endif
+constexpr uint32_t DEFAULT_SYNC_TASKS_PER_THREAD = 144;
 
-namespace uOS {
+struct Config {
+    uint32_t maxTaskCount = DEFAULT_MAX_TASK_COUNT;
+    uint32_t maxTimerCount = DEFAULT_MAX_TIMER_COUNT;
+
+    struct Advanced {
+        uint32_t syncTasksPerThread = DEFAULT_SYNC_TASKS_PER_THREAD;
+    } advanced{};
+};
 
 // timerId
-#if uOS_FW_MAX_TIMER_COUNT > 65536
-using TimerId = uint_fast32_t;
-#else
-using TimerId = uint_fast16_t;
-#endif
+using TimerId = uint16_t;
 
 // Not a live timer. Allocation never returns this value.
 constexpr TimerId IDLE_TIMER_ID = 0;
 
 // taskId
-#if uOS_FW_MAX_TASK_COUNT > 256
-using TaskId = uint_fast16_t;
-#else
-using TaskId = uint_fast8_t;
-#endif
+using TaskId = uint16_t;
 
 // Not a live task. Allocation never returns this value. Distinct from isTaskIdle.
 constexpr TaskId NO_TASK_ID = 0;
 
 // signal
-using SignalId = uint_fast16_t;
+using SignalId = uint16_t;
 
 // published tick signals
 constexpr SignalId SIG_TICK_SEC = static_cast<SignalId>(4);

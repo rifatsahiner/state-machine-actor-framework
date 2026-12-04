@@ -5,7 +5,18 @@
 
 namespace uOS {
 
-size_t syncScanThreadCount(size_t taskCount) { return taskCount / uOS_FW_SYNC_TASKS_PER_THREAD + 1; }
+size_t syncScanThreadCount(size_t taskCount, size_t syncTasksPerThread) {
+    ASSERT_FOR_FATAL(syncTasksPerThread > 0);
+    return taskCount / syncTasksPerThread + 1;
+}
+
+size_t maxSyncScanThreadCount(size_t hwThreads) {
+    constexpr size_t kFallbackHwThreads = 8;
+    constexpr size_t kMinScanThreads = 2;
+    constexpr size_t kMaxScanThreads = 64;
+    const size_t base = hwThreads == 0 ? kFallbackHwThreads : hwThreads;
+    return std::clamp(base, kMinScanThreads, kMaxScanThreads);
+}
 
 SyncScanRange syncScanSlice(size_t taskCount, size_t threadCount, size_t threadIndex) {
     SyncScanRange range{0, 0};
@@ -20,7 +31,9 @@ SyncScanRange syncScanSlice(size_t taskCount, size_t threadCount, size_t threadI
     return range;
 }
 
-SyncTaskScanner::SyncTaskScanner(size_t extraWorkers, StartFn onStart) : _extraWorkers(extraWorkers), _onStart(onStart) {
+SyncTaskScanner::SyncTaskScanner(size_t extraWorkers, StartFn onStart, size_t syncTasksPerThread)
+    : _extraWorkers(extraWorkers), _onStart(onStart), _syncTasksPerThread(syncTasksPerThread) {
+    ASSERT_FOR_FATAL(_syncTasksPerThread > 0);
     _workers.reserve(extraWorkers);
     for (size_t i = 0; i < extraWorkers; ++i) {
         _workers.emplace_back([this, i] { workerMain(i); });
@@ -49,7 +62,7 @@ void SyncTaskScanner::run(size_t taskCount, void* ctx, SliceFn fn, size_t thread
         return;
     }
 
-    size_t threads = threadCount == 0 ? syncScanThreadCount(taskCount) : threadCount;
+    size_t threads = threadCount == 0 ? syncScanThreadCount(taskCount, _syncTasksPerThread) : threadCount;
     if (threads == 0) {
         threads = 1;
     }

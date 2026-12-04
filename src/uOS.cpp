@@ -56,6 +56,48 @@ void logStopSignal() {
     }
 }
 
+struct NormalizedConfig {
+    size_t maxTaskCount;
+    size_t maxTimerCount;
+    size_t syncTasksPerThread;
+    std::vector<std::string> errors;
+};
+
+NormalizedConfig normalizeConfig(const Config& config) {
+    NormalizedConfig out{
+        config.maxTaskCount,
+        config.maxTimerCount,
+        config.advanced.syncTasksPerThread,
+        {},
+    };
+
+    if (config.maxTaskCount > MAX_TASK_COUNT_LIMIT) {
+        out.maxTaskCount = MAX_TASK_COUNT_LIMIT;
+        out.errors.push_back("Configured maxTaskCount (" + std::to_string(config.maxTaskCount) + ") exceeds maximum (" +
+                             std::to_string(MAX_TASK_COUNT_LIMIT) + "); falling back to " + std::to_string(MAX_TASK_COUNT_LIMIT));
+    } else if (config.maxTaskCount == 0) {
+        out.maxTaskCount = 1;
+        out.errors.push_back("Configured maxTaskCount (0) is invalid; falling back to 1");
+    }
+
+    if (config.maxTimerCount > MAX_TIMER_COUNT_LIMIT) {
+        out.maxTimerCount = MAX_TIMER_COUNT_LIMIT;
+        out.errors.push_back("Configured maxTimerCount (" + std::to_string(config.maxTimerCount) + ") exceeds maximum (" +
+                             std::to_string(MAX_TIMER_COUNT_LIMIT) + "); falling back to " + std::to_string(MAX_TIMER_COUNT_LIMIT));
+    } else if (config.maxTimerCount == 0) {
+        out.maxTimerCount = 1;
+        out.errors.push_back("Configured maxTimerCount (0) is invalid; falling back to 1");
+    }
+
+    if (config.advanced.syncTasksPerThread == 0) {
+        out.syncTasksPerThread = DEFAULT_SYNC_TASKS_PER_THREAD;
+        out.errors.push_back("Configured syncTasksPerThread (0) is invalid; falling back to " +
+                             std::to_string(DEFAULT_SYNC_TASKS_PER_THREAD));
+    }
+
+    return out;
+}
+
 } // namespace
 
 #ifdef uOS_ENABLE_CLI
@@ -66,7 +108,10 @@ std::unique_ptr<cli::StandaloneAsioCliTelnetServer> FW::_cliServer;
 std::unordered_map<std::string, cli::CmdHandler> FW::_menuHandlerMap;
 #endif
 
-void FW::init(int argc, char* argv[], const std::string& appName) {
+void FW::init(int argc, char* argv[], const std::string& appName, const Config& config) {
+    ASSERT_FOR_FATAL(!_initialized && _taskMap.empty() && _timerStorageMap.empty());
+    _initialized = true;
+
 #ifdef uOS_ENABLE_TUI
     bool tui = true;
 #endif
@@ -75,16 +120,21 @@ void FW::init(int argc, char* argv[], const std::string& appName) {
     int cliPort = 42069; // default CLI port
 #endif
 
+    const NormalizedConfig cfg = normalizeConfig(config);
+    _maxTaskCount = cfg.maxTaskCount;
+    _maxTimerCount = cfg.maxTimerCount;
+    _syncTasksPerThread = cfg.syncTasksPerThread;
+
     // init usage lists
-    _taskIdUsageList.fill(false);
+    _taskIdUsageList.assign(_maxTaskCount + 1, 0);
+    _freeTimerIds.resize(_maxTimerCount);
     _freeTimerHead = 0;
-    _freeTimerCount = uOS_FW_MAX_TIMER_COUNT - 1;
-    for (uint_fast16_t i = 0; i < _freeTimerCount; ++i) {
+    _freeTimerCount = _maxTimerCount;
+    for (size_t i = 0; i < _maxTimerCount; ++i) {
         _freeTimerIds[i] = static_cast<TimerId>(i + 1);
     }
-    _taskMap.clear();
     _syncTaskList.clear();
-    _syncTaskList.reserve(uOS_FW_MAX_TASK_COUNT);
+    _syncTaskList.reserve(_maxTaskCount);
     _syncScanActive = false;
     _syncScanGraveyard.clear();
     _subsMap.clear();
@@ -143,6 +193,10 @@ void FW::init(int argc, char* argv[], const std::string& appName) {
 #else
     Logger::init(argc, argv, appName);
 #endif
+
+    for (const auto& err : cfg.errors) {
+        SLOG(LogLevel::LOG_ERROR, "{}", err);
+    }
 
 #ifdef uOS_ENABLE_CLI
     // init cli if activated
@@ -223,17 +277,26 @@ int32_t FW::run() {
     // sparam.sched_priority = sched_get_priority_max(SCHED_FIFO);
     // pthread_setschedparam(pthread_self(), SCHED_FIFO, &sparam) == 0;
 
-    // Pool covers a full task table. The FW thread is one of the scan threads.
-    const size_t extraScanWorkers = syncScanThreadCount(static_cast<size_t>(uOS_FW_MAX_TASK_COUNT)) - 1;
-    SyncTaskScanner syncScanner(extraScanWorkers, prepareLogThread);
+    // Pool covers a full task table, capped to host hardware concurrency ([2, 64]).
+    // The FW thread is one of the scan threads.
+    const size_t requestedScanThreads = syncScanThreadCount(_maxTaskCount, _syncTasksPerThread);
+    const size_t maxScanThreads = maxSyncScanThreadCount();
+    const size_t totalScanThreads = std::min(requestedScanThreads, maxScanThreads);
+    const size_t extraScanWorkers = totalScanThreads - 1;
+    SyncTaskScanner syncScanner(extraScanWorkers, prepareLogThread, _syncTasksPerThread);
 
     // start logger
     Logger::start();
     SLOG(uOS::LogLevel::LOG_INFO, "Welcome to uOS application...");
+    if (requestedScanThreads > maxScanThreads) {
+        SLOG(uOS::LogLevel::LOG_WARNING,
+             "Requested sync scan thread count ({}) exceeds host limit ({}); capping to {} scan threads",
+             requestedScanThreads, maxScanThreads, totalScanThreads);
+    }
     SLOG(uOS::LogLevel::LOG_INFO, "FW run loop entry");
 
     std::vector<SyncTask*> syncSnapshot;
-    syncSnapshot.reserve(uOS_FW_MAX_TASK_COUNT);
+    syncSnapshot.reserve(_maxTaskCount);
     auto wakeup = std::chrono::steady_clock::now();
 
     //
@@ -439,8 +502,8 @@ void FW::_retireTasks(std::vector<std::shared_ptr<Task>> dying) {
 void FW::_releaseTaskId(TaskId taskId) {
     std::lock_guard lock(_taskMutex);
     ASSERT_FOR_FATAL(taskId != NO_TASK_ID);
-    ASSERT_FOR_FATAL(taskId < uOS_FW_MAX_TASK_COUNT);
-    _taskIdUsageList[taskId] = false;
+    ASSERT_FOR_FATAL(taskId <= _maxTaskCount);
+    _taskIdUsageList[taskId] = 0;
 }
 
 void FW::_dropTaskRegistrations(TaskId taskId) {
@@ -821,10 +884,10 @@ void FW::_publishEventCommon(std::shared_ptr<const Event>&& event, std::vector<T
 }
 
 TaskId FW::_getAvailableTaskId(void) {
-    // Id 0 is NO_TASK_ID and is never issued.
-    for (uint_fast16_t i = 1; i < uOS_FW_MAX_TASK_COUNT; i++) {
-        if (_taskIdUsageList[i] == false) {
-            _taskIdUsageList[i] = true;
+    // Id 0 is NO_TASK_ID and is never issued. Valid IDs are 1.._maxTaskCount.
+    for (size_t i = 1; i <= _maxTaskCount; ++i) {
+        if (_taskIdUsageList[i] == 0) {
+            _taskIdUsageList[i] = 1;
             return static_cast<TaskId>(i);
         }
     }
@@ -836,17 +899,22 @@ TimerId FW::_getAvailableTimerId(void) {
     ASSERT_FOR_FATAL(_freeTimerCount > 0);
 
     TimerId id = _freeTimerIds[_freeTimerHead];
-    _freeTimerHead = static_cast<uint_fast16_t>((_freeTimerHead + 1) % uOS_FW_MAX_TIMER_COUNT);
+    if (++_freeTimerHead == _maxTimerCount) {
+        _freeTimerHead = 0;
+    }
     --_freeTimerCount;
     return id;
 }
 
 void FW::_releaseTimerId(TimerId timerId) {
     ASSERT_FOR_FATAL(timerId != IDLE_TIMER_ID);
-    ASSERT_FOR_FATAL(timerId < uOS_FW_MAX_TIMER_COUNT);
-    ASSERT_FOR_FATAL(_freeTimerCount < uOS_FW_MAX_TIMER_COUNT - 1);
+    ASSERT_FOR_FATAL(timerId <= _maxTimerCount);
+    ASSERT_FOR_FATAL(_freeTimerCount < _maxTimerCount);
 
-    uint_fast16_t tail = static_cast<uint_fast16_t>((_freeTimerHead + _freeTimerCount) % uOS_FW_MAX_TIMER_COUNT);
+    size_t tail = _freeTimerHead + _freeTimerCount;
+    if (tail >= _maxTimerCount) {
+        tail -= _maxTimerCount;
+    }
     _freeTimerIds[tail] = timerId;
     ++_freeTimerCount;
 }

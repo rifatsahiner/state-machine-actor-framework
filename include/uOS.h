@@ -6,7 +6,6 @@
 #include <functional>
 #include <utility>
 
-#include <array>
 #include <forward_list>
 #include <shared_mutex>
 #include <string>
@@ -37,7 +36,7 @@ namespace uOS {
 class FW {
 public:
     // fw op
-    static void init(int argc, char* argv[], const std::string& appName = "uOS-App");
+    static void init(int argc, char* argv[], const std::string& appName = "uOS-App", const Config& config = {});
     static int32_t run(void);
     static void kill(void);
 
@@ -83,10 +82,16 @@ private:
         std::shared_ptr<const Event> eventPtr;
     };
 
+    static inline bool _initialized = false;
     static volatile inline bool _isRunning = true;
 
-    // task related. Ids 1 .. MAX-1; NO_TASK_ID is never stored.
-    static inline std::array<bool, uOS_FW_MAX_TASK_COUNT> _taskIdUsageList;
+    // active runtime limits (configured in FW::init)
+    static inline size_t _maxTaskCount = DEFAULT_MAX_TASK_COUNT;
+    static inline size_t _maxTimerCount = DEFAULT_MAX_TIMER_COUNT;
+    static inline size_t _syncTasksPerThread = DEFAULT_SYNC_TASKS_PER_THREAD;
+
+    // task related. Ids 1 .. _maxTaskCount; NO_TASK_ID (0) is never stored.
+    static inline std::vector<uint8_t> _taskIdUsageList = std::vector<uint8_t>(DEFAULT_MAX_TASK_COUNT + 1, 0);
     static inline std::unordered_map<TaskId, std::shared_ptr<Task>> _taskMap;
     // Non-owning pointers. _taskMap owns the task until deleteTask unlinks it.
     // A delete during a scan parks that shared_ptr in _syncScanGraveyard, so the
@@ -100,10 +105,10 @@ private:
     static inline std::vector<std::pair<TaskId, std::weak_ptr<Task>>> _deleteList;
     static inline std::mutex _listMutex;
 
-    // timer related. Ids 1 .. MAX-1; IDLE_TIMER_ID is never stored.
-    static inline std::array<TimerId, uOS_FW_MAX_TIMER_COUNT> _freeTimerIds{};
-    static inline uint_fast16_t _freeTimerHead = 0;
-    static inline uint_fast16_t _freeTimerCount = 0;
+    // timer related. Ids 1 .. _maxTimerCount; IDLE_TIMER_ID (0) is never stored.
+    static inline std::vector<TimerId> _freeTimerIds;
+    static inline size_t _freeTimerHead = 0;
+    static inline size_t _freeTimerCount = 0;
     static inline std::unordered_map<TimerId, TimerNode> _timerStorageMap;
     static inline std::forward_list<std::pair<TimerId, uint_fast16_t>> _timerQueue;
     static inline std::mutex _timerMutex;
